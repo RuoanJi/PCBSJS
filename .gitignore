@@ -1,0 +1,25 @@
+# Local environment variables (use .env.example as template)
+.env
+.env.local
+
+# Build outputs
+bin/
+obj/
+
+# Visual Studio / IDE files
+.vs/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+.vscode/
+.idea/
+
+# Compiled binaries & proprietary game assemblies
+*.dll
+*.pdb
+
+# Local runtime / exported data & vendored assets
+pcbsjs.json
+pcbsjs_db.json
+vuetify.min.css
