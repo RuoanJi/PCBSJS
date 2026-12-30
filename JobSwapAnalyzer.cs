@@ -116,6 +116,8 @@ internal static class JobSwapAnalyzer
         public bool IsKeepOriginal;
         public bool IsDual;
         public bool IsAddSecondToOriginal;
+        public bool IsSwapSecondMatching;
+        public bool IsFreeRemoveExtra;
         public bool NeedsSli;
         public bool NeedsCrossfire;
         public PartDesc Part;
@@ -126,6 +128,8 @@ internal static class JobSwapAnalyzer
         public int Watts;
         public string Note;
         public int[] BrandCounts;
+        public PartInstance KeptUnlockedGpu;
+        public List<PartInstance> RemovedUnlockedGpus;
     }
 
     private sealed class SecondaryOption
@@ -529,8 +533,6 @@ internal static class JobSwapAnalyzer
         List<PartInstance> allUnlockedGpus = unlocked.Where(p =>
             p.GetPart().m_type == PartDesc.Type.GPU || p.GetPart().m_type == PartDesc.Type.WATER_COOLED_GPU).ToList();
         List<PartInstance> unlockedGpus = allUnlockedGpus.Skip(committedGpuCount).ToList();
-        PartInstance primaryUnlockedGpu = unlockedGpus.Count > 0 ? unlockedGpus[0] : null;
-        List<PartInstance> extraUnlockedGpus = unlockedGpus.Count > 1 ? unlockedGpus.Skip(1).ToList() : new List<PartInstance>();
 
         List<PartInstance> unlockedRam = ramCommitted ? new List<PartInstance>() : unlocked.Where(p => p.GetPart().m_type == PartDesc.Type.RAM).ToList();
         List<PartInstance> unlockedStorage = storageCommitted ? new List<PartInstance>() : unlocked.Where(p => PartDesc.s_storageTypes.Contains(p.GetPart().m_type)).ToList();
@@ -577,7 +579,7 @@ internal static class JobSwapAnalyzer
             installPartObjectives.ContainsKey(PartDesc.Type.CPU) ||
             (canPlayReq != null && !canPlayReq.Assess(basePc, ProgramRequirementsDesc.Category.CPU)));
 
-        bool gpuMustChange = primaryUnlockedGpu != null && (
+        bool gpuMustChange = unlockedGpus.Count > 0 && (
             upgradeObjectives.ContainsKey(PartDesc.Type.GPU) ||
             upgradeObjectives.ContainsKey(PartDesc.Type.WATER_COOLED_GPU) ||
             installPartObjectives.ContainsKey(PartDesc.Type.GPU) ||
@@ -665,7 +667,8 @@ internal static class JobSwapAnalyzer
         }
 
         // Pre-build SocketBundles for original socket + cross-socket options (when motherboard is unlocked & uncommitted)
-        bool allowDualGpu = requiresDoubleGpu || hasBenchTarget;
+        bool hasExistingDualGpu = basePc.pciSlots != null && basePc.pciSlots.Count(p => p != null) >= 2;
+        bool allowDualGpu = requiresDoubleGpu || hasBenchTarget || hasExistingDualGpu;
         CpuSocket origSocket = (basePc.cpuID?.GetPart() as PartDescCPU)?.m_socket ?? CpuSocket.LGA_1151_SKY;
         Dictionary<CpuSocket, SocketBundle> socketBundles = BuildSocketBundles(
             origSocket, unlockedMobo, unlockedCooler, basePc, shopParts,
@@ -678,14 +681,8 @@ internal static class JobSwapAnalyzer
             storageTargetGb, lockedStorageCount, lockedStorageGb,
             upgradeObjectives, installPartObjectives, activeBrands, ResolveRole);
 
-        // Pre-build Extra GPU slots (if > 1 unlocked GPU) & Other unlocked slots
+        // Pre-build Other unlocked slots (all GPUs are handled jointly in BuildGpuCandidates)
         List<SecondarySlot> staticExtraSlots = new();
-        for (int i = 0; i < extraUnlockedGpus.Count; i++)
-        {
-            staticExtraSlots.Add(BuildExtraGpuSlot(
-                extraUnlockedGpus[i], i + 2, basePc, shopParts,
-                canPlayReq, upgradeObjectives, installPartObjectives, activeBrands, ResolveRole));
-        }
         foreach (PartInstance extra in extraUnlocked)
         {
             staticExtraSlots.Add(BuildGenericOtherSlot(
@@ -698,9 +695,9 @@ internal static class JobSwapAnalyzer
             unlockedRam, ramRequiredUnmet, ramKeepTotal, basePc, shopParts,
             ramTargetGb, hasBenchTarget, upgradeObjectives, installPartObjectives, activeBrands);
 
-        // Build GPU candidates (independent of RAM & CPU)
+        // Build GPU candidates jointly across all GPU slots (independent of RAM & CPU)
         List<GpuCand> gpuCands = BuildGpuCandidates(
-            primaryUnlockedGpu, extraUnlockedGpus.Count, gpuMustChange, requiresDoubleGpu,
+            unlockedGpus, gpuMustChange, requiresDoubleGpu,
             committedGpuCount, lockedGpuCount, basePc, shopParts,
             hasBenchTarget, canPlayReq, upgradeObjectives, installPartObjectives, activeBrands);
 
@@ -866,10 +863,50 @@ internal static class JobSwapAnalyzer
         // Materialize winning swaps into report.Rows and untouched unlocked parts into report.KeptParts
         List<string> brandLabels = activeBrands;
 
-        // 1. GPU
-        if (winner.Gpu != null && !winner.Gpu.IsKeepOriginal && winner.Gpu.Part != null)
+        // 1. GPU (unified across single & dual GPU configurations)
+        static string FormatGpuGroupName(List<PartInstance> gpus)
         {
-            if (winner.Gpu.IsAddSecondToOriginal)
+            if (gpus == null || gpus.Count == 0) return "GPU";
+            if (gpus.Count == 1) return gpus[0].GetPart().m_uiName;
+            string firstId = gpus[0].GetPart().m_id;
+            if (gpus.All(g => g.GetPart().m_id == firstId))
+            {
+                return $"{gpus.Count}× {gpus[0].GetPart().m_uiName}";
+            }
+            return string.Join(" + ", gpus.Select(g => g.GetPart().m_uiName).ToArray());
+        }
+
+        if (winner.Gpu != null && !winner.Gpu.IsKeepOriginal)
+        {
+            if (winner.Gpu.IsFreeRemoveExtra)
+            {
+                if (winner.Gpu.KeptUnlockedGpu != null)
+                {
+                    PartDesc keptDesc = winner.Gpu.KeptUnlockedGpu.GetPart();
+                    report.KeptParts.Add(new KeptInPcEntry
+                    {
+                        SlotLabel = "GPU #1",
+                        OriginalPartName = keptDesc.m_uiName,
+                        KeepValue = winner.Gpu.KeptUnlockedGpu.GetResaleValue(),
+                        Reason = "kept (single GPU sufficient)"
+                    });
+                }
+
+                List<PartInstance> removed = winner.Gpu.RemovedUnlockedGpus ?? new List<PartInstance>();
+                if (removed.Count > 0)
+                {
+                    PartDesc firstRemoved = removed[0].GetPart();
+                    string label = removed.Count == 1 ? "GPU #2" : $"Extra GPUs ({removed.Count}×)";
+                    string note = winner.Gpu.Note;
+                    if (hasBenchTarget) note = AppendNote(note, $"3DMark {winner.CombinedBenchScore}");
+                    SwapRole role = ResolveRole(firstRemoved.m_type);
+                    SwappablePartRow freeRow = MakeRow(label, firstRemoved.m_type, role, true,
+                        FormatGpuGroupName(removed), removed.Count, winner.Gpu.Keep, null, 0, note);
+                    freeRow.IsFreeRemoval = true;
+                    report.Rows.Add(freeRow);
+                }
+            }
+            else if (winner.Gpu.IsAddSecondToOriginal && winner.Gpu.Part != null)
             {
                 string note = winner.Gpu.Note;
                 if (hasBenchTarget) note = AppendNote(note, $"For 3DMark {winner.CombinedBenchScore}");
@@ -877,41 +914,76 @@ internal static class JobSwapAnalyzer
                 report.Rows.Add(MakeRow("GPU #2 (Add)", winner.Gpu.Part.m_type, SwapRole.TargetUnmet, false,
                     "(empty slot)", 0, 0, winner.Gpu.Part, 1, note));
 
-                if (primaryUnlockedGpu != null)
+                PartInstance keptInst = winner.Gpu.KeptUnlockedGpu ?? (unlockedGpus.Count > 0 ? unlockedGpus[0] : null);
+                if (keptInst != null)
                 {
-                    PartDesc origGpu = primaryUnlockedGpu.GetPart();
+                    PartDesc origGpu = keptInst.GetPart();
                     report.KeptParts.Add(new KeptInPcEntry
                     {
                         SlotLabel = "GPU #1",
                         OriginalPartName = origGpu.m_uiName,
-                        KeepValue = primaryUnlockedGpu.GetResaleValue(),
+                        KeepValue = keptInst.GetResaleValue(),
                         Reason = "paired for dual GPU"
                     });
                 }
             }
-            else if (primaryUnlockedGpu != null)
+            else if (winner.Gpu.IsSwapSecondMatching && winner.Gpu.Part != null)
             {
-                PartDesc origGpu = primaryUnlockedGpu.GetPart();
-                string label = winner.Gpu.IsDual ? "GPU (Dual)" : (allUnlockedGpus.Count > 1 ? "GPU #1" : "GPU");
+                if (winner.Gpu.KeptUnlockedGpu != null)
+                {
+                    PartDesc keptDesc = winner.Gpu.KeptUnlockedGpu.GetPart();
+                    report.KeptParts.Add(new KeptInPcEntry
+                    {
+                        SlotLabel = "GPU #1",
+                        OriginalPartName = keptDesc.m_uiName,
+                        KeepValue = winner.Gpu.KeptUnlockedGpu.GetResaleValue(),
+                        Reason = "paired for dual GPU"
+                    });
+                }
+
+                List<PartInstance> removed = winner.Gpu.RemovedUnlockedGpus ?? new List<PartInstance>();
+                if (removed.Count > 0)
+                {
+                    PartDesc firstRemoved = removed[0].GetPart();
+                    string label = removed.Count == 1 ? "GPU #2" : $"GPU #2 ({removed.Count}× → 1×)";
+                    string note = winner.Gpu.Note;
+                    if (hasBenchTarget) note = AppendNote(note, $"For 3DMark {winner.CombinedBenchScore}");
+                    note = AppendMatchedBrandNotes(note, winner.Gpu.Part, brandLabels);
+                    SwapRole role = gpuMustChange || hasBenchTarget ? SwapRole.TargetUnmet : ResolveRole(firstRemoved.m_type);
+                    report.Rows.Add(MakeRow(label, firstRemoved.m_type, role, false,
+                        FormatGpuGroupName(removed), removed.Count, winner.Gpu.Keep, winner.Gpu.Part, 1, note));
+                }
+            }
+            else if (winner.Gpu.Part != null && unlockedGpus.Count > 0)
+            {
+                List<PartInstance> removed = winner.Gpu.RemovedUnlockedGpus ?? unlockedGpus;
+                PartDesc firstOrig = removed[0].GetPart();
+                string label = winner.Gpu.IsDual
+                    ? "GPU (Dual)"
+                    : (removed.Count > 1 ? $"GPU ({removed.Count}× → 1×)" : "GPU");
                 string note = winner.Gpu.Note;
                 if (hasBenchTarget) note = AppendNote(note, $"For 3DMark {winner.CombinedBenchScore}");
                 note = AppendMatchedBrandNotes(note, winner.Gpu.Part, brandLabels);
-                SwapRole role = gpuMustChange || hasBenchTarget ? SwapRole.TargetUnmet : ResolveRole(origGpu.m_type);
-                report.Rows.Add(MakeRow(label, origGpu.m_type, role, false, origGpu.m_uiName, 1,
-                    primaryUnlockedGpu.GetResaleValue(), winner.Gpu.Part, winner.Gpu.Qty, note));
+                SwapRole role = gpuMustChange || hasBenchTarget ? SwapRole.TargetUnmet : ResolveRole(firstOrig.m_type);
+                report.Rows.Add(MakeRow(label, firstOrig.m_type, role, false,
+                    FormatGpuGroupName(removed), removed.Count, winner.Gpu.Keep, winner.Gpu.Part, winner.Gpu.Qty, note));
             }
         }
-        else if (primaryUnlockedGpu != null)
+        else if (unlockedGpus.Count > 0)
         {
-            PartDesc origGpu = primaryUnlockedGpu.GetPart();
-            string label = allUnlockedGpus.Count > 1 ? "GPU #1" : "GPU";
-            report.KeptParts.Add(new KeptInPcEntry
+            for (int gi = 0; gi < unlockedGpus.Count; gi++)
             {
-                SlotLabel = label,
-                OriginalPartName = origGpu.m_uiName,
-                KeepValue = primaryUnlockedGpu.GetResaleValue(),
-                Reason = hasBenchTarget ? "kept for 3DMark/budget" : "over budget"
-            });
+                PartInstance gInst = unlockedGpus[gi];
+                PartDesc origGpu = gInst.GetPart();
+                string label = unlockedGpus.Count > 1 ? $"GPU #{gi + 1}" : "GPU";
+                report.KeptParts.Add(new KeptInPcEntry
+                {
+                    SlotLabel = label,
+                    OriginalPartName = origGpu.m_uiName,
+                    KeepValue = gInst.GetResaleValue(),
+                    Reason = hasBenchTarget ? "kept for 3DMark/budget" : "over budget"
+                });
+            }
         }
 
         // 2. CPU
@@ -1454,8 +1526,7 @@ internal static class JobSwapAnalyzer
     }
 
     private static List<GpuCand> BuildGpuCandidates(
-        PartInstance primaryUnlockedGpu,
-        int extraUnlockedGpuCount,
+        List<PartInstance> unlockedGpus,
         bool gpuMustChange,
         bool requiresDoubleGpu,
         int committedGpuCount,
@@ -1472,6 +1543,28 @@ internal static class JobSwapAnalyzer
         List<PartDescGPU> existingGpus = basePc?.pciSlots != null
             ? basePc.pciSlots.Where(p => p != null).Select(p => p.GetPart() as PartDescGPU).Where(g => g != null).ToList()
             : new List<PartDescGPU>();
+
+        List<PartDescGPU> fixedGpuDescs = new();
+        if (basePc?.pciSlots != null)
+        {
+            int seenCommitted = 0;
+            for (int s = 0; s < basePc.pciSlots.Length; s++)
+            {
+                PartInstance pi = basePc.pciSlots[s];
+                if (pi == null) continue;
+                if (pi.GetJobId() != 0)
+                {
+                    if (pi.GetPart() is PartDescGPU g) fixedGpuDescs.Add(g);
+                }
+                else if (seenCommitted < committedGpuCount)
+                {
+                    if (pi.GetPart() is PartDescGPU g) fixedGpuDescs.Add(g);
+                    seenCommitted++;
+                }
+            }
+        }
+        int fixedGpuCount = fixedGpuDescs.Count;
+        int totalUnlockedGpuKeep = unlockedGpus.Sum(p => p.GetResaleValue());
 
         PartDesc installGpuRef = null;
         int installGpuQty = 1;
@@ -1490,12 +1583,12 @@ internal static class JobSwapAnalyzer
         bool alreadyHasDualGpu = existingGpus.Count >= 2;
         bool needDualGpu = (requiresDoubleGpu && !alreadyHasDualGpu) ||
                            (installGpuRef != null && installGpuQty >= 2 && existingGpus.Count(g => g.GetQuality() >= minInstallGpuQual.Value) < installGpuQty);
-        bool allowDualGpu = requiresDoubleGpu || hasBenchTarget || (installGpuRef != null && installGpuQty >= 2);
+        bool allowDualGpu = requiresDoubleGpu || hasBenchTarget || alreadyHasDualGpu || (installGpuRef != null && installGpuQty >= 2);
 
         int origGpuScore = hasBenchTarget ? SafeGet3dMarkGpuScore(basePc) : 0;
         int origGpuWatts = existingGpus.Sum(g => g.m_wattage);
 
-        if (primaryUnlockedGpu == null && !needDualGpu)
+        if (unlockedGpus.Count == 0 && !needDualGpu)
         {
             cands.Add(new GpuCand
             {
@@ -1526,9 +1619,8 @@ internal static class JobSwapAnalyzer
             });
         }
 
-        PartDesc origGpu = primaryUnlockedGpu?.GetPart() ?? existingGpus.FirstOrDefault();
-        int gpuKeep = primaryUnlockedGpu?.GetResaleValue() ?? 0;
-        float origGpuQuality = origGpu?.GetQuality() ?? 0f;
+        PartDesc origGpu = unlockedGpus.FirstOrDefault()?.GetPart() ?? existingGpus.FirstOrDefault();
+        float origGpuQuality = existingGpus.Count > 0 ? existingGpus.Max(g => g.GetQuality()) : (origGpu?.GetQuality() ?? 0f);
         bool gpuUpg = upgrades.ContainsKey(PartDesc.Type.GPU) || upgrades.ContainsKey(PartDesc.Type.WATER_COOLED_GPU);
         float? minGpuPlayScore = canPlayReq?.m_gpu != null ? canPlayReq.m_gpu.Test() : null;
         int? minVramGb = canPlayReq?.m_gpu != null ? canPlayReq.m_gpu.m_vramGb : null;
@@ -1536,6 +1628,65 @@ internal static class JobSwapAnalyzer
             ? "Min upgrade"
             : (installGpuRef != null ? $"≥ {installGpuRef.m_uiName}" : null);
         int brandDim = activeBrands.Count;
+
+        // 0. Free removal of extra unlocked GPU(s) when PC starts with 2+ GPUs and a single remaining GPU is sufficient
+        if (!needDualGpu && !requiresDoubleGpu && !gpuMustChange && unlockedGpus.Count > 0 && existingGpus.Count >= 2 && fixedGpuCount <= 1)
+        {
+            if (fixedGpuCount == 1)
+            {
+                PartDescGPU remainGpu = fixedGpuDescs[0];
+                bool ok = (!minInstallGpuQual.HasValue || (installGpuQty <= 1 && remainGpu.GetQuality() >= minInstallGpuQual.Value)) &&
+                          (!minGpuPlayScore.HasValue || remainGpu.Test() >= minGpuPlayScore.Value) &&
+                          (!minVramGb.HasValue || remainGpu.m_vramGb >= minVramGb.Value);
+                if (ok)
+                {
+                    int sc = hasBenchTarget ? RigDesignerSolver.CalculateGpuScore(remainGpu, 1) : 0;
+                    cands.Add(new GpuCand
+                    {
+                        IsKeepOriginal = false,
+                        IsDual = false,
+                        IsFreeRemoveExtra = true,
+                        Score = sc,
+                        Cost = 0,
+                        Keep = totalUnlockedGpuKeep,
+                        Watts = remainGpu.m_wattage,
+                        Note = "Free pull ($0 — single GPU sufficient)",
+                        RemovedUnlockedGpus = new List<PartInstance>(unlockedGpus)
+                    });
+                }
+            }
+            else if (unlockedGpus.Count >= 2)
+            {
+                // Try keeping each distinct unlocked GPU model (picking lowest-resale instance to keep in PC)
+                HashSet<string> triedKeepIds = new(StringComparer.OrdinalIgnoreCase);
+                foreach (PartInstance candidateKeep in unlockedGpus.OrderBy(p => p.GetResaleValue()))
+                {
+                    if (candidateKeep.GetPart() is not PartDescGPU remainGpu) continue;
+                    if (!triedKeepIds.Add(remainGpu.m_id)) continue;
+
+                    bool ok = (!minInstallGpuQual.HasValue || (installGpuQty <= 1 && remainGpu.GetQuality() >= minInstallGpuQual.Value)) &&
+                              (!minGpuPlayScore.HasValue || remainGpu.Test() >= minGpuPlayScore.Value) &&
+                              (!minVramGb.HasValue || remainGpu.m_vramGb >= minVramGb.Value);
+                    if (!ok) continue;
+
+                    List<PartInstance> removed = unlockedGpus.Where(p => p != candidateKeep).ToList();
+                    int sc = hasBenchTarget ? RigDesignerSolver.CalculateGpuScore(remainGpu, 1) : 0;
+                    cands.Add(new GpuCand
+                    {
+                        IsKeepOriginal = false,
+                        IsDual = false,
+                        IsFreeRemoveExtra = true,
+                        Score = sc,
+                        Cost = 0,
+                        Keep = removed.Sum(p => p.GetResaleValue()),
+                        Watts = remainGpu.m_wattage,
+                        Note = "Free pull ($0 — single GPU sufficient)",
+                        KeptUnlockedGpu = candidateKeep,
+                        RemovedUnlockedGpus = removed
+                    });
+                }
+            }
+        }
 
         ComputerSave gpuSim = SafeClone(basePc);
         if (gpuSim.pciSlots != null)
@@ -1551,8 +1702,8 @@ internal static class JobSwapAnalyzer
 
         bool preferWc = origGpu != null && origGpu.m_type == PartDesc.Type.WATER_COOLED_GPU;
 
-        // 1. Single-GPU replacements (only when dual GPU is not mandatory)
-        if (!needDualGpu && primaryUnlockedGpu != null)
+        // 1. Single-GPU replacement (replaces ALL unlocked GPUs with 1x shop GPU; only when no fixed GPU remains and dual GPU is not mandatory)
+        if (!needDualGpu && fixedGpuCount == 0 && unlockedGpus.Count > 0)
         {
             int bestScore = -1;
             int[] brandBestScore = new int[brandDim];
@@ -1598,23 +1749,56 @@ internal static class JobSwapAnalyzer
                         Qty = 1,
                         Score = sc,
                         Cost = g.m_price,
-                        Keep = gpuKeep,
+                        Keep = totalUnlockedGpuKeep,
                         Watts = gpuDesc.m_wattage,
                         Note = gpuNote,
-                        BrandCounts = ComputeBrandCounts(g, 1, activeBrands)
+                        BrandCounts = ComputeBrandCounts(g, 1, activeBrands),
+                        RemovedUnlockedGpus = new List<PartInstance>(unlockedGpus)
                     });
                 }
             }
         }
 
-        // 2. Dual-GPU options: (a) Keep existing GPU #1 + add 1x matching shop GPU; (b) Replace with 2x identical shop GPU
+        // 2. Dual-GPU options:
+        //    (a) Keep 1 existing GPU + pair with 1x matching shop GPU (either add to single GPU, or swap GPU #2 on a dual-GPU PC)
+        //    (b) Replace ALL unlocked GPUs with 2x identical dual-capable shop GPUs
         if (allowDualGpu)
         {
-            // (a) Keep existing single GPU and pair with 1x matching shop GPU (same chipset & VRAM, m_doubleGPU)
-            if (existingGpus.Count == 1 && existingGpus[0].m_doubleGPU && !string.IsNullOrEmpty(existingGpus[0].m_chipSet) &&
-                (!minInstallGpuQual.HasValue || installGpuQty < 2 || existingGpus[0].GetQuality() >= minInstallGpuQual.Value))
+            // (a) Keep 1 existing GPU + 1x matching shop GPU (same chipset, VRAM, SLI/CF mode, m_doubleGPU)
+            PartDescGPU pairBaseGpu = null;
+            PartInstance pairKeptInst = null;
+            List<PartInstance> pairRemoved = null;
+            bool isAddSecond = false;
+            bool isSwapSecond = false;
+
+            if (existingGpus.Count == 1)
             {
-                PartDescGPU baseGpu = existingGpus[0];
+                pairBaseGpu = existingGpus[0];
+                pairKeptInst = unlockedGpus.Count > 0 ? unlockedGpus[0] : null;
+                pairRemoved = new List<PartInstance>();
+                isAddSecond = true;
+            }
+            else if (existingGpus.Count >= 2 && unlockedGpus.Count >= 1 && fixedGpuCount <= 1)
+            {
+                if (fixedGpuCount == 1)
+                {
+                    pairBaseGpu = fixedGpuDescs[0];
+                    pairKeptInst = null;
+                    pairRemoved = new List<PartInstance>(unlockedGpus);
+                }
+                else
+                {
+                    pairKeptInst = unlockedGpus.OrderBy(p => p.GetResaleValue()).First();
+                    pairBaseGpu = pairKeptInst.GetPart() as PartDescGPU;
+                    pairRemoved = unlockedGpus.Where(p => p != pairKeptInst).ToList();
+                }
+                isSwapSecond = true;
+            }
+
+            if (pairBaseGpu != null && pairBaseGpu.m_doubleGPU && !string.IsNullOrEmpty(pairBaseGpu.m_chipSet) &&
+                (!minInstallGpuQual.HasValue || installGpuQty < 2 || pairBaseGpu.GetQuality() >= minInstallGpuQual.Value))
+            {
+                int pairKeep = pairRemoved.Sum(p => p.GetResaleValue());
                 int bestPairScore = -1;
                 int[] brandBestPairScore = new int[brandDim];
                 for (int b = 0; b < brandDim; b++) brandBestPairScore[b] = -1;
@@ -1623,8 +1807,9 @@ internal static class JobSwapAnalyzer
                 foreach (PartDesc g in shopParts)
                 {
                     if (g is not PartDescGPU gpuDesc || !gpuDesc.m_doubleGPU) continue;
-                    if (!string.Equals(gpuDesc.m_chipSet, baseGpu.m_chipSet, StringComparison.OrdinalIgnoreCase)) continue;
-                    if (gpuDesc.m_vramGb != baseGpu.m_vramGb) continue;
+                    if (gpuDesc.m_useSLI != pairBaseGpu.m_useSLI) continue;
+                    if (!string.Equals(gpuDesc.m_chipSet, pairBaseGpu.m_chipSet, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (gpuDesc.m_vramGb != pairBaseGpu.m_vramGb) continue;
                     if (gpuUpg && g.GetQuality() <= origGpuQuality) continue;
                     if (minInstallGpuQual.HasValue && g.GetQuality() < minInstallGpuQual.Value) continue;
                     if (minGpuPlayScore.HasValue && gpuDesc.Test() < minGpuPlayScore.Value) continue;
@@ -1632,7 +1817,7 @@ internal static class JobSwapAnalyzer
                     if (!IsGpuCaseCompatible(gpuDesc, basePc)) continue;
 
                     int sc = hasBenchTarget
-                        ? Math.Min(RigDesignerSolver.CalculateGpuScore(baseGpu, 2), RigDesignerSolver.CalculateGpuScore(gpuDesc, 2))
+                        ? Math.Min(RigDesignerSolver.CalculateGpuScore(pairBaseGpu, 2), RigDesignerSolver.CalculateGpuScore(gpuDesc, 2))
                         : 0;
 
                     bool take = hasBenchTarget ? (sc > bestPairScore) : (bestPairScore < 0);
@@ -1657,24 +1842,27 @@ internal static class JobSwapAnalyzer
                         {
                             IsKeepOriginal = false,
                             IsDual = true,
-                            IsAddSecondToOriginal = true,
+                            IsAddSecondToOriginal = isAddSecond,
+                            IsSwapSecondMatching = isSwapSecond,
                             NeedsSli = gpuDesc.m_useSLI,
                             NeedsCrossfire = !gpuDesc.m_useSLI,
                             Part = g,
                             Qty = 1,
                             Score = sc,
                             Cost = g.m_price,
-                            Keep = 0,
-                            Watts = baseGpu.m_wattage + gpuDesc.m_wattage,
+                            Keep = pairKeep,
+                            Watts = pairBaseGpu.m_wattage + gpuDesc.m_wattage,
                             Note = AppendNote(gpuNote, $"Dual GPU ({modeLabel})"),
-                            BrandCounts = ComputeBrandCounts(g, 1, activeBrands)
+                            BrandCounts = ComputeBrandCounts(g, 1, activeBrands),
+                            KeptUnlockedGpu = pairKeptInst,
+                            RemovedUnlockedGpus = pairRemoved
                         });
                     }
                 }
             }
 
-            // (b) Replace unlocked GPU with 2x identical dual-capable shop GPU (Pareto-pruned per SLI / CrossFire & per brand)
-            if (primaryUnlockedGpu != null && extraUnlockedGpuCount == 0 && lockedGpuCount == 0 && committedGpuCount == 0)
+            // (b) Replace ALL unlocked GPUs with 2x identical dual-capable shop GPU (Pareto-pruned per SLI / CrossFire & per brand)
+            if (unlockedGpus.Count > 0 && fixedGpuCount == 0)
             {
                 int bestCfScore = -1;
                 int bestSliScore = -1;
@@ -1740,10 +1928,11 @@ internal static class JobSwapAnalyzer
                             Qty = 2,
                             Score = sc,
                             Cost = g.m_price * 2,
-                            Keep = gpuKeep,
+                            Keep = totalUnlockedGpuKeep,
                             Watts = gpuDesc.m_wattage * 2,
                             Note = AppendNote(gpuNote, $"Dual GPU ({modeLabel})"),
-                            BrandCounts = ComputeBrandCounts(g, 2, activeBrands)
+                            BrandCounts = ComputeBrandCounts(g, 2, activeBrands),
+                            RemovedUnlockedGpus = new List<PartInstance>(unlockedGpus)
                         });
                     }
                 }
@@ -2076,70 +2265,6 @@ internal static class JobSwapAnalyzer
         return slot;
     }
 
-    private static SecondarySlot BuildExtraGpuSlot(
-        PartInstance gpuInst, int index, ComputerSave basePc, List<PartDesc> shopParts,
-        ProgramRequirementsDesc canPlayReq,
-        Dictionary<PartDesc.Type, UpgradePartObjective> upgrades,
-        Dictionary<PartDesc.Type, KeyValuePair<PartDesc, int>> installs,
-        List<string> activeBrands, Func<PartDesc.Type, SwapRole> resolveRole)
-    {
-        PartDesc orig = gpuInst.GetPart();
-        int keep = gpuInst.GetResaleValue();
-        SecondarySlot slot = new()
-        {
-            SlotLabel = $"GPU #{index}",
-            PartType = orig.m_type,
-            BaseRole = resolveRole(orig.m_type),
-            OriginalPartName = orig.m_uiName,
-            OriginalCount = 1,
-            KeepValue = keep
-        };
-
-        slot.Options.Add(new SecondaryOption { IsKeepOriginal = true, Cost = 0, Keep = 0 });
-
-        float? minGpuScore = canPlayReq?.m_gpu != null ? canPlayReq.m_gpu.Test() : null;
-        int? minVramGb = canPlayReq?.m_gpu != null ? canPlayReq.m_gpu.m_vramGb : null;
-
-        ComputerSave gpuSim = SafeClone(basePc);
-        for (int s = 0; s < gpuSim.pciSlots.Length; s++)
-        {
-            if (gpuSim.pciSlots[s] != null && gpuSim.pciSlots[s].GetJobId() == 0) gpuSim.pciSlots[s] = null;
-        }
-
-        HashSet<string> seen = new();
-        PartDesc rec = FindRecommendedGpu(orig, gpuSim, shopParts, minGpuScore, minVramGb, upgrades, installs);
-        if (rec != null && seen.Add(rec.m_id))
-        {
-            slot.Options.Add(new SecondaryOption
-            {
-                Part = rec,
-                Qty = 1,
-                Cost = rec.m_price,
-                Keep = keep,
-                BrandCounts = ComputeBrandCounts(rec, 1, activeBrands)
-            });
-        }
-
-        for (int b = 0; b < activeBrands.Count; b++)
-        {
-            string brand = activeBrands[b];
-            PartDesc bRec = FindRecommendedGpu(orig, gpuSim, shopParts, minGpuScore, minVramGb, upgrades, installs, p => IsBrandMatch(p, brand));
-            if (bRec != null && seen.Add(bRec.m_id))
-            {
-                slot.Options.Add(new SecondaryOption
-                {
-                    Part = bRec,
-                    Qty = 1,
-                    Cost = bRec.m_price,
-                    Keep = keep,
-                    BrandCounts = ComputeBrandCounts(bRec, 1, activeBrands)
-                });
-            }
-        }
-
-        return slot;
-    }
-
     private static SecondarySlot BuildGenericOtherSlot(
         PartInstance extra, ComputerSave basePc, List<PartDesc> shopParts,
         Dictionary<PartDesc.Type, UpgradePartObjective> upgrades,
@@ -2340,45 +2465,6 @@ internal static class JobSwapAnalyzer
             if (!IsCompatible(c, simPc)) continue;
             if (!LiquidCoolerFitsCase(c, simPc)) continue;
             return c;
-        }
-
-        return null;
-    }
-
-    private static PartDesc FindRecommendedGpu(
-        PartDesc origGpu, ComputerSave simPc, List<PartDesc> shopParts,
-        float? minGpuScore, int? minVramGb,
-        Dictionary<PartDesc.Type, UpgradePartObjective> upgrades,
-        Dictionary<PartDesc.Type, KeyValuePair<PartDesc, int>> installs,
-        Func<PartDesc, bool> extraFilter = null)
-    {
-        float? minInstallQual = null;
-        if (installs.TryGetValue(PartDesc.Type.GPU, out KeyValuePair<PartDesc, int> inst))
-        {
-            minInstallQual = inst.Key.GetQuality();
-        }
-        else if (installs.TryGetValue(PartDesc.Type.WATER_COOLED_GPU, out KeyValuePair<PartDesc, int> instWc))
-        {
-            minInstallQual = instWc.Key.GetQuality();
-        }
-
-        bool mustUpgrade = upgrades.ContainsKey(PartDesc.Type.GPU) || upgrades.ContainsKey(PartDesc.Type.WATER_COOLED_GPU);
-        float origQuality = origGpu.GetQuality();
-        bool preferWaterCooled = origGpu.m_type == PartDesc.Type.WATER_COOLED_GPU;
-
-        foreach (PartDesc g in shopParts)
-        {
-            bool matchType = preferWaterCooled
-                ? g.m_type == PartDesc.Type.WATER_COOLED_GPU
-                : (g.m_type == PartDesc.Type.GPU || g.m_type == PartDesc.Type.WATER_COOLED_GPU);
-            if (!matchType || g is not PartDescGPU gpuDesc) continue;
-            if (mustUpgrade && g.GetQuality() <= origQuality) continue;
-            if (minInstallQual.HasValue && g.GetQuality() < minInstallQual.Value) continue;
-            if (minGpuScore.HasValue && gpuDesc.Test() < minGpuScore.Value) continue;
-            if (minVramGb.HasValue && gpuDesc.m_vramGb < minVramGb.Value) continue;
-            if (!IsCompatible(g, simPc)) continue;
-            if (extraFilter != null && !extraFilter(g)) continue;
-            return g;
         }
 
         return null;
@@ -2721,27 +2807,8 @@ internal static class JobSwapAnalyzer
     private static bool LiquidCoolerFitsCase(PartDesc cooler, ComputerSave simPc)
     {
         if (cooler == null || cooler.m_type != PartDesc.Type.LIQUID_COOLER) return true;
-        try
-        {
-            PartDesc caseDesc = simPc?.caseID?.GetPart();
-            if (caseDesc == null) return true;
-            GameObject prefab = PartsDatabase.GetPrefab(caseDesc);
-            Case caseComp = prefab != null ? prefab.GetComponent<Case>() : null;
-            if (caseComp?.radiatorSlots == null || caseComp.radiatorSlots.Length == 0) return true;
-            for (int i = 0; i < caseComp.radiatorSlots.Length; i++)
-            {
-                Slot s = caseComp.radiatorSlots[i];
-                if (s != null && s.FitsSlot(cooler))
-                {
-                    return true;
-                }
-            }
-            return false;
-        }
-        catch
-        {
-            return true;
-        }
+        PartDesc caseDesc = simPc?.caseID?.GetPart();
+        return RigDesignerSolver.IsCoolerCompatibleWithCase(cooler, caseDesc);
     }
 
     private static bool GetMoboSupportsSli(PartDesc mobo)

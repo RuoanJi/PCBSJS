@@ -420,10 +420,17 @@ public static class RigDesignerSolver
     private static readonly FieldInfo CaseMaxFanHeightField = CaseType?.GetField("m_maxCPUFanHeight", AnyInstance);
     private static readonly FieldInfo CaseMaxPsuLenField = CaseType?.GetField("m_maxPSULength", AnyInstance);
     private static readonly FieldInfo CasePsuSizesField = CaseType?.GetField("m_PSUSize", AnyInstance);
+    private static readonly FieldInfo CaseMaxRad120Field = CaseType?.GetField("m_maxRadiatorLength120mm", AnyInstance);
+    private static readonly FieldInfo CaseMaxRad140Field = CaseType?.GetField("m_maxRadiatorLength140mm", AnyInstance);
 
     private static readonly FieldInfo CoolerSocketReqField = CoolerType?.GetField("m_socketRequirement", AnyInstance);
     private static readonly FieldInfo CoolerHeightField = CoolerType?.GetField("m_height", AnyInstance);
+    private static readonly FieldInfo CoolerSizeField = CoolerType?.GetField("m_size", AnyInstance);
+    private static readonly FieldInfo CoolerSlotsField = CoolerType?.GetField("m_slots", AnyInstance);
     private static readonly FieldInfo StorageSizeGbField = StorageType?.GetField("m_sizeGb", AnyInstance);
+    private static readonly MethodInfo SlotCanInstallFanOrRadMethod = typeof(Slot).GetMethod("CanInstallFanOrRadiator", AnyInstance);
+    private static readonly Dictionary<string, bool> _coolerCaseFitCache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string, bool> _caseReservoirSupportCache = new(StringComparer.OrdinalIgnoreCase);
     private static FieldInfo _socketReqListField;
 
     private sealed class CandidatePart
@@ -672,8 +679,163 @@ public static class RigDesignerSolver
     private static List<PSUSize> GetCasePsuSizes(PartDesc pcCase) =>
         pcCase != null && CasePsuSizesField != null ? CasePsuSizesField.GetValue(pcCase) as List<PSUSize> : null;
 
+    private static int GetCaseMaxRad120(PartDesc pcCase) =>
+        pcCase != null && CaseMaxRad120Field != null && CaseType != null && CaseType.IsInstanceOfType(pcCase)
+            ? (int)CaseMaxRad120Field.GetValue(pcCase)
+            : 0;
+
+    private static int GetCaseMaxRad140(PartDesc pcCase) =>
+        pcCase != null && CaseMaxRad140Field != null && CaseType != null && CaseType.IsInstanceOfType(pcCase)
+            ? (int)CaseMaxRad140Field.GetValue(pcCase)
+            : 0;
+
     private static int GetCoolerHeight(PartDesc cooler) =>
-        cooler != null && CoolerHeightField != null ? (int)CoolerHeightField.GetValue(cooler) : 0;
+        cooler != null && CoolerHeightField != null && CoolerType != null && CoolerType.IsInstanceOfType(cooler)
+            ? (int)CoolerHeightField.GetValue(cooler)
+            : 0;
+
+    private static int GetCoolerSize(PartDesc cooler) =>
+        cooler != null && CoolerSizeField != null && CoolerType != null && CoolerType.IsInstanceOfType(cooler)
+            ? (int)CoolerSizeField.GetValue(cooler)
+            : 0;
+
+    private static int GetCoolerSlots(PartDesc cooler) =>
+        cooler != null && CoolerSlotsField != null && CoolerType != null && CoolerType.IsInstanceOfType(cooler)
+            ? Math.Max(1, (int)CoolerSlotsField.GetValue(cooler))
+            : 1;
+
+    public static bool CaseSupportsCustomWaterCooling(PartDesc pcCase)
+    {
+        if (pcCase == null) return true;
+        if (_caseReservoirSupportCache.TryGetValue(pcCase.m_id, out bool cached))
+        {
+            return cached;
+        }
+
+        bool supported = true;
+        try
+        {
+            GameObject prefab = PartsDatabase.GetPrefab(pcCase);
+            Case caseComp = prefab != null ? prefab.GetComponent<Case>() : null;
+            if (caseComp != null)
+            {
+                supported = caseComp.reservoirSlots != null && caseComp.reservoirSlots.Length > 0;
+            }
+        }
+        catch
+        {
+            supported = true;
+        }
+
+        _caseReservoirSupportCache[pcCase.m_id] = supported;
+        return supported;
+    }
+
+    public static bool IsCoolerCompatibleWithCase(PartDesc cooler, PartDesc pcCase)
+    {
+        if (cooler == null || pcCase == null) return true;
+
+        // PartDescCooler.GetCompatiblity checks m_height <= m_maxCPUFanHeight for both air and liquid CPU coolers
+        if (cooler.m_type == PartDesc.Type.AIR_COOLER || cooler.m_type == PartDesc.Type.LIQUID_COOLER)
+        {
+            int maxFan = GetCaseMaxCpuFanHeight(pcCase);
+            int height = GetCoolerHeight(cooler);
+            if (maxFan > 0 && height > maxFan)
+            {
+                return false;
+            }
+        }
+
+        if (cooler.m_type == PartDesc.Type.AIR_COOLER)
+        {
+            return true;
+        }
+
+        if (PartDesc.s_waterCoolingTypes != null && PartDesc.s_waterCoolingTypes.Contains(cooler.m_type))
+        {
+            if (!CaseSupportsCustomWaterCooling(pcCase))
+            {
+                return false;
+            }
+        }
+
+        if (cooler.m_type != PartDesc.Type.LIQUID_COOLER && cooler.m_type != PartDesc.Type.RADIATOR)
+        {
+            return true;
+        }
+
+        string cacheKey = $"{pcCase.m_id}|{cooler.m_id}";
+        if (_coolerCaseFitCache.TryGetValue(cacheKey, out bool cached))
+        {
+            return cached;
+        }
+
+        // Fast metadata check against PartDescCase.m_maxRadiatorLength120mm / 140mm
+        if (CaseType != null && CaseType.IsInstanceOfType(pcCase))
+        {
+            int max120 = GetCaseMaxRad120(pcCase);
+            int max140 = GetCaseMaxRad140(pcCase);
+            int radSize = GetCoolerSize(cooler);
+            int radSlots = GetCoolerSlots(cooler);
+
+            if (max120 <= 0 && max140 <= 0)
+            {
+                _coolerCaseFitCache[cacheKey] = false;
+                return false;
+            }
+            if (radSize == 120 && radSlots > max120)
+            {
+                _coolerCaseFitCache[cacheKey] = false;
+                return false;
+            }
+            if (radSize == 140 && radSlots > max140)
+            {
+                _coolerCaseFitCache[cacheKey] = false;
+                return false;
+            }
+            if (radSize == 11 && radSlots > max120 && radSlots > max140)
+            {
+                _coolerCaseFitCache[cacheKey] = false;
+                return false;
+            }
+        }
+
+        // Exact prefab slot check (matches Case.GetCompatibilityWithPart -> Slot.CanInstallFanOrRadiator)
+        bool fits = true;
+        try
+        {
+            GameObject prefab = PartsDatabase.GetPrefab(pcCase);
+            Case caseComp = prefab != null ? prefab.GetComponent<Case>() : null;
+            if (caseComp != null)
+            {
+                Slot[] caseRadSlots = caseComp.radiatorSlots;
+                if (caseRadSlots == null || caseRadSlots.Length == 0)
+                {
+                    fits = false;
+                }
+                else if (SlotCanInstallFanOrRadMethod != null)
+                {
+                    fits = false;
+                    for (int i = 0; i < caseRadSlots.Length; i++)
+                    {
+                        Slot s = caseRadSlots[i];
+                        if (s != null && (bool)SlotCanInstallFanOrRadMethod.Invoke(s, new object[] { caseComp, cooler, caseRadSlots }))
+                        {
+                            fits = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        catch
+        {
+            fits = true;
+        }
+
+        _coolerCaseFitCache[cacheKey] = fits;
+        return fits;
+    }
 
     private static int GetStorageSizeGb(PartDesc storage) =>
         storage != null && StorageSizeGbField != null && StorageType != null && StorageType.IsInstanceOfType(storage)
@@ -1317,9 +1479,11 @@ public static class RigDesignerSolver
         int targetScore,
         string preferredCaseId)
     {
-        List<CandidatePart> prunedCases = request.PinnedSlots.ContainsKey(RigSlotKind.Case)
+        PartDesc pinnedCase = request.PinnedSlots != null && request.PinnedSlots.TryGetValue(RigSlotKind.Case, out RigPartChoice pCase) ? pCase?.Part : null;
+        PartDesc pinnedCooler = request.PinnedSlots != null && request.PinnedSlots.TryGetValue(RigSlotKind.Cooler, out RigPartChoice pCooler) ? pCooler?.Part : null;
+        List<CandidatePart> prunedCases = pinnedCase != null
             ? cases
-            : PruneCases(cases, request.Mode, request.RequiredBrand, preferredCaseId);
+            : PruneCases(cases, request.Mode, request.RequiredBrand, preferredCaseId, pinnedCooler, request.RequiredCoolerType == PartDesc.Type.LIQUID_COOLER);
         bool hasAnyOwnedCase = prunedCases.Any(c => c.IsOwned);
         bool hasBrandReq = !string.IsNullOrEmpty(request.RequiredBrand) && request.RequiredBrandCount > 0;
         bool hasDualSli = request.AllowDualGpu && gpuSetups.Any(g => g.NeedsSli);
@@ -1402,14 +1566,50 @@ public static class RigDesignerSolver
                     }
                 }
 
-                CandidatePart coolerCand = PickBestCooler(coolers, cpu.m_socket, request.Mode);
-                if (coolerCand == null) continue;
-                PartDesc cooler = coolerCand.Part;
+                List<CandidatePart> coolerOptions = new();
+                CandidatePart defaultCooler = PickBestCooler(coolers, cpu.m_socket, request.Mode, pinnedCase);
+                if (defaultCooler != null) coolerOptions.Add(defaultCooler);
+
+                // If Case & Cooler aren't pinned and the default cooler doesn't fit the preferred/owned case (or any pruned case),
+                // also try the best cooler that fits the preferred/owned case or any pruned case.
+                if (pinnedCase == null && pinnedCooler == null && defaultCooler != null)
+                {
+                    if (!string.IsNullOrEmpty(preferredCaseId))
+                    {
+                        CandidatePart prefCaseCand = prunedCases.FirstOrDefault(c => IsPreferredCase(c.Part, preferredCaseId));
+                        if (prefCaseCand != null && !IsCoolerCompatibleWithCase(defaultCooler.Part, prefCaseCand.Part))
+                        {
+                            CandidatePart prefCooler = PickBestCooler(coolers, cpu.m_socket, request.Mode, prefCaseCand.Part);
+                            if (prefCooler != null && !coolerOptions.Contains(prefCooler)) coolerOptions.Add(prefCooler);
+                        }
+                    }
+
+                    CandidatePart bestOwnedCase = prunedCases.FirstOrDefault(c => c.IsOwned);
+                    if (bestOwnedCase != null && !IsCoolerCompatibleWithCase(defaultCooler.Part, bestOwnedCase.Part))
+                    {
+                        CandidatePart ownedCaseCooler = PickBestCooler(coolers, cpu.m_socket, request.Mode, bestOwnedCase.Part);
+                        if (ownedCaseCooler != null && !coolerOptions.Contains(ownedCaseCooler)) coolerOptions.Add(ownedCaseCooler);
+                    }
+
+                    if (!prunedCases.Any(c => IsCoolerCompatibleWithCase(defaultCooler.Part, c.Part)))
+                    {
+                        CandidatePart fittingCooler = PickBestCooler(
+                            coolers.Where(cl => prunedCases.Any(ca => IsCoolerCompatibleWithCase(cl.Part, ca.Part))).ToList(),
+                            cpu.m_socket,
+                            request.Mode);
+                        if (fittingCooler != null && !coolerOptions.Contains(fittingCooler)) coolerOptions.Add(fittingCooler);
+                    }
+                }
+                if (coolerOptions.Count == 0) continue;
 
                 CandidatePart storageCand = request.Mode == RigSolverMode.MaxPCBayProfit
                     ? storages.OrderByDescending(s => s.IsOwned ? s.Part.m_sellPrice : -s.Part.m_price).FirstOrDefault()
                     : sortedStorages.FirstOrDefault();
                 if (storageCand == null) continue;
+
+                foreach (CandidatePart coolerCand in coolerOptions)
+                {
+                PartDesc cooler = coolerCand.Part;
 
                 foreach (GpuSetup gpuSetup in gpuSetups)
                 {
@@ -1484,7 +1684,7 @@ public static class RigDesignerSolver
                             {
                                 // Try swapping non-core slots to RequiredBrand in ascending extra-cost order
                                 TrySwapSlotForBrand(ref chosenStorage, storages, request.RequiredBrand, request.Mode, ref count, request.RequiredBrandCount);
-                                TrySwapSlotForBrand(ref chosenCooler, coolers.Where(c => c.Part != null && CoolerType != null && CoolerType.IsInstanceOfType(c.Part) && CoolerSupportsSocket(c.Part, cpu.m_socket)).ToList(), request.RequiredBrand, request.Mode, ref count, request.RequiredBrandCount);
+                                TrySwapSlotForBrand(ref chosenCooler, coolers.Where(c => c.Part != null && CoolerType != null && CoolerType.IsInstanceOfType(c.Part) && CoolerSupportsSocket(c.Part, cpu.m_socket) && IsCoolerCompatibleWithCase(c.Part, chosenCase.Part)).ToList(), request.RequiredBrand, request.Mode, ref count, request.RequiredBrandCount);
                                 TrySwapSlotForBrand(ref chosenRam, rams.Where(r => r.Part is PartDescRAM pr && pr.m_ramType == GetMoboRamType(mb) && pr.m_sizeGb * ramQty >= request.MinRamGb).ToList(), request.RequiredBrand, request.Mode, ref count, request.RequiredBrandCount);
                                 TrySwapSlotForBrand(ref chosenPsu, psus.Where(p => p.Part is PartDescPSU pp && pp.m_wattage >= neededWatts).ToList(), request.RequiredBrand, request.Mode, ref count, request.RequiredBrandCount);
                                 if (count < request.RequiredBrandCount)
@@ -1556,6 +1756,7 @@ public static class RigDesignerSolver
                             bestResult = candidate;
                         }
                     }
+                }
                 }
             }
         }
@@ -2011,6 +2212,16 @@ public static class RigDesignerSolver
                     ? (int)StorageSizeGbField.GetValue(part)
                     : 0;
                 return sizeGb > 0 ? $"{sizeGb}GB • {part.m_type}" : part.m_type.ToString();
+            case RigSlotKind.Cooler:
+                if (part.m_type == PartDesc.Type.LIQUID_COOLER)
+                {
+                    int rawSize = GetCoolerSize(part);
+                    int fanMm = rawSize == 11 ? 140 : rawSize;
+                    int radMm = fanMm * GetCoolerSlots(part);
+                    return radMm > 0 ? $"AIO • {radMm}mm" : "AIO Liquid";
+                }
+                int h = GetCoolerHeight(part);
+                return h > 0 ? $"Air • {h}mm" : "Air Cooler";
             default:
                 return part.m_type.ToString();
         }
@@ -2120,11 +2331,13 @@ public static class RigDesignerSolver
                 {
                     int maxGpu = GetCaseMaxGpuLength(part);
                     if (maxGpu > 0 && gpu.m_length > maxGpu) return false;
+                    if (PartDesc.s_waterCoolingTypes != null && PartDesc.s_waterCoolingTypes.Contains(gpu.m_type) &&
+                        !CaseSupportsCustomWaterCooling(part))
+                        return false;
                 }
-                if (cooler != null && cooler.m_type == PartDesc.Type.AIR_COOLER)
+                if (cooler != null && !IsCoolerCompatibleWithCase(cooler, part))
                 {
-                    int maxFan = GetCaseMaxCpuFanHeight(part);
-                    if (maxFan > 0 && GetCoolerHeight(cooler) > maxFan) return false;
+                    return false;
                 }
                 return true;
 
@@ -2150,6 +2363,9 @@ public static class RigDesignerSolver
                 {
                     int maxGpu = GetCaseMaxGpuLength(pcCase);
                     if (maxGpu > 0 && g.m_length > maxGpu) return false;
+                    if (PartDesc.s_waterCoolingTypes != null && PartDesc.s_waterCoolingTypes.Contains(g.m_type) &&
+                        !CaseSupportsCustomWaterCooling(pcCase))
+                        return false;
                 }
                 return true;
 
@@ -2161,11 +2377,7 @@ public static class RigDesignerSolver
             case RigSlotKind.Cooler:
                 if (part == null || CoolerType == null || !CoolerType.IsInstanceOfType(part)) return false;
                 if (mb != null && !CoolerSupportsSocket(part, GetMoboSocket(mb))) return false;
-                if (pcCase != null && part.m_type == PartDesc.Type.AIR_COOLER)
-                {
-                    int maxFan = GetCaseMaxCpuFanHeight(pcCase);
-                    if (maxFan > 0 && GetCoolerHeight(part) > maxFan) return false;
-                }
+                if (pcCase != null && !IsCoolerCompatibleWithCase(part, pcCase)) return false;
                 return true;
 
             case RigSlotKind.Psu:
@@ -2337,6 +2549,15 @@ public static class RigDesignerSolver
         int maxGpu = GetCaseMaxGpuLength(pcCase);
         int maxPsu = GetCaseMaxPsuLength(pcCase);
         int maxFan = GetCaseMaxCpuFanHeight(pcCase);
+        int maxRad120 = GetCaseMaxRad120(pcCase);
+        int maxRad140 = GetCaseMaxRad140(pcCase);
+        string radStr = (maxRad120 <= 0 && maxRad140 <= 0)
+            ? "None"
+            : string.Join(" / ", new[]
+            {
+                maxRad120 > 0 ? $"{maxRad120 * 120}mm(120)" : null,
+                maxRad140 > 0 ? $"{maxRad140 * 140}mm(140)" : null
+            }.Where(s => s != null).ToArray());
 
         CareerStatus career = CareerStatus.Get();
         Dictionary<string, int> owned = GetAvailableOwnedPartCounts();
@@ -2347,7 +2568,7 @@ public static class RigDesignerSolver
             : (inShop ? "Unlocked in Shop" : "Locked in Shop (fallback until unlocked)");
 
         return $"{pcCase.m_manufacturer} {pcCase.m_uiName}  (${pcCase.m_price})  •  {avail}\n" +
-               $"Mobos: {moboStr}   •   GPU ≤ {maxGpu}mm   •   PSU ≤ {maxPsu}mm   •   Cooler ≤ {maxFan}mm";
+               $"Mobos: {moboStr}   •   GPU ≤ {maxGpu}mm   •   PSU ≤ {maxPsu}mm   •   Air ≤ {maxFan}mm   •   Rad: {radStr}";
     }
 
     private static string FormatCaseBriefSummary(PartDesc pcCase, bool inShop, bool isOwned)
@@ -2530,7 +2751,13 @@ public static class RigDesignerSolver
         return result;
     }
 
-    private static List<CandidatePart> PruneCases(List<CandidatePart> cases, RigSolverMode mode, string requiredBrand = null, string preferredCaseId = null)
+    private static List<CandidatePart> PruneCases(
+        List<CandidatePart> cases,
+        RigSolverMode mode,
+        string requiredBrand = null,
+        string preferredCaseId = null,
+        PartDesc requiredCooler = null,
+        bool requireLiquidCoolerSupport = false)
     {
         List<CandidatePart> result = cases.Where(c => c.IsOwned).ToList();
         if (!string.IsNullOrEmpty(preferredCaseId))
@@ -2559,6 +2786,21 @@ public static class RigDesignerSolver
         else
         {
             result.AddRange(cases.Where(c => !c.IsOwned).OrderBy(c => c.EffectiveCost).Take(10));
+        }
+
+        if (requiredCooler != null)
+        {
+            foreach (CandidatePart c in cases.Where(c => !c.IsOwned && IsCoolerCompatibleWithCase(requiredCooler, c.Part)).OrderBy(c => c.EffectiveCost).Take(6))
+            {
+                if (!result.Contains(c)) result.Add(c);
+            }
+        }
+        else if (requireLiquidCoolerSupport)
+        {
+            foreach (CandidatePart c in cases.Where(c => !c.IsOwned && (GetCaseMaxRad120(c.Part) > 0 || GetCaseMaxRad140(c.Part) > 0)).OrderBy(c => c.EffectiveCost).Take(6))
+            {
+                if (!result.Contains(c)) result.Add(c);
+            }
         }
 
         if (!string.IsNullOrEmpty(requiredBrand))
@@ -2756,9 +2998,14 @@ public static class RigDesignerSolver
         return compat.OrderBy(r => r.EffectiveCost).ThenByDescending(r => ((PartDescRAM)r.Part).m_speedMhz).FirstOrDefault();
     }
 
-    private static CandidatePart PickBestCooler(List<CandidatePart> coolers, CpuSocket socket, RigSolverMode mode)
+    private static CandidatePart PickBestCooler(List<CandidatePart> coolers, CpuSocket socket, RigSolverMode mode, PartDesc requiredCase = null)
     {
-        var compat = coolers.Where(c => c.Part != null && CoolerType != null && CoolerType.IsInstanceOfType(c.Part) && CoolerSupportsSocket(c.Part, socket));
+        var compat = coolers.Where(c =>
+            c.Part != null &&
+            CoolerType != null &&
+            CoolerType.IsInstanceOfType(c.Part) &&
+            CoolerSupportsSocket(c.Part, socket) &&
+            (requiredCase == null || IsCoolerCompatibleWithCase(c.Part, requiredCase)));
         if (mode == RigSolverMode.MaxPCBayProfit)
         {
             CandidatePart bestOwned = compat.Where(c => c.IsOwned).OrderByDescending(c => c.Part.m_sellPrice).FirstOrDefault();
@@ -2782,7 +3029,6 @@ public static class RigDesignerSolver
         string preferredCaseId = null)
     {
         MotherboardType mbSize = GetMoboSize(mb);
-        int coolerHeight = GetCoolerHeight(cooler);
 
         List<CandidatePart> compat = cases.Where(c =>
         {
@@ -2793,8 +3039,7 @@ public static class RigDesignerSolver
             int maxGpu = GetCaseMaxGpuLength(c.Part);
             if (maxGpu > 0 && maxGpuLengthNeeded > maxGpu)
                 return false;
-            int maxFan = GetCaseMaxCpuFanHeight(c.Part);
-            if (cooler.m_type == PartDesc.Type.AIR_COOLER && maxFan > 0 && coolerHeight > maxFan)
+            if (cooler != null && !IsCoolerCompatibleWithCase(cooler, c.Part))
                 return false;
             return true;
         }).ToList();
